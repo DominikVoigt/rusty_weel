@@ -11,7 +11,6 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::{Read, Seek},
     str::FromStr,
     sync::{Arc, Mutex, Weak},
     thread::{self, sleep, ThreadId},
@@ -665,7 +664,7 @@ impl ConnectionWrapper {
         if status < 200 || status >= 300 {
             response_headers.insert("cpee_salvage".to_owned(), "true".to_owned());
             let callback_res =
-                this.handle_callback(Some(status), CallbackType::Raw(&body), response_headers);
+                this.handle_callback(Some(status), CallbackType::Raw(body), response_headers);
             callback_res?
         } else {
             // Accept callback if header is set
@@ -676,7 +675,7 @@ impl ConnectionWrapper {
                     response_headers.insert("cpee_update".to_owned(), "true".to_owned());
                     let callback_res = this.handle_callback(
                         Some(status),
-                        CallbackType::Raw(&body),
+                        CallbackType::Raw(body),
                         response_headers,
                     );
                     callback_res?
@@ -722,7 +721,7 @@ impl ConnectionWrapper {
                 }
             } else {
                 let callback_res =
-                    this.handle_callback(Some(status), CallbackType::Raw(&body), response_headers);
+                    this.handle_callback(Some(status), CallbackType::Raw(body), response_headers);
                 callback_res?
             }
         }
@@ -754,13 +753,9 @@ impl ConnectionWrapper {
             let body = match content.pop().unwrap() {
                 Parameter::SimpleParameter { value, .. } => value.clone(),
                 Parameter::ComplexParameter {
-                    mut content_handle, ..
+                    content, ..
                 } => {
-                    let mut body = String::new();
-                    content_handle.rewind()?;
-                    content_handle.read_to_string(&mut body)?;
-                    content_handle.rewind()?;
-                    body
+                    str::from_utf8(&content)?.to_owned()
                 }
             };
 

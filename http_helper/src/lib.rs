@@ -7,10 +7,9 @@ use reqwest::{
     }, header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, ToStrError}
 };
 use serde::Serialize;
-use tempfile::tempfile;
 
 use std::{
-    collections::HashMap, fmt::Debug, fs, io::{Read, Seek, Write}, str::FromStr, time::Duration
+    collections::HashMap, fmt::Debug, io::Read, str::FromStr, time::Duration
 };
 
 pub use mime::*;
@@ -35,13 +34,12 @@ pub enum Parameter {
         param_type: ParameterType,
     },
 
-    // Since File is not cloneable, we do not merge simple and complex parameters into an enum
     // For sending/receiving files
     ComplexParameter {
         name: String,
         //  If no charset is specified, the default is ASCII (US-ASCII) unless overridden by the user agent's settings (https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types)
         mime_type: Mime,
-        content_handle: fs::File,
+        content: Bytes,
     },
 }
 
@@ -172,18 +170,10 @@ impl Client {
                     }
                 }
             },
-            Parameter::ComplexParameter {
-                name,
-                mime_type,
-                content_handle,
-            } => {
+            complex @ Parameter::ComplexParameter { .. } => {
                 // If we add a complex parameter, we no longer can send the request as form url encoded
                 self.form_url_encoded = false;
-                Parameter::ComplexParameter {
-                    name,
-                    mime_type,
-                    content_handle,
-                }
+                complex
             }
         };
         self.parameters.push(parameter);
@@ -197,16 +187,12 @@ impl Client {
         &mut self,
         name: &str,
         mime_type: Mime,
-        data: &[u8],
+        data: impl Into<Bytes>,
     ) -> Result<()> {
-        let mut file = tempfile()?;
-        file.write_all(data)?;
-        file.rewind()?;
-
         self.add_parameter(Parameter::ComplexParameter {
             name: name.to_owned(),
             mime_type,
-            content_handle: file,
+            content: data.into(),
         });
         Ok(())
     }
@@ -393,13 +379,9 @@ impl Client {
             }
             Parameter::ComplexParameter {
                 mime_type,
-                mut content_handle,
+                content,
                 ..
             } => {
-                // We read out the content handle, otherwise we could stream in the file read (better) but then it would use transfer-encoding chunked -> currently not supported
-                let mut content = Vec::new();
-                content_handle.rewind()?;
-                content_handle.read_to_end(&mut content)?;
                 let body_length = content.len();
                 let request_builder = request_builder.body(content);
                 self.headers.append(CONTENT_LENGTH, body_length.into());
@@ -473,13 +455,9 @@ fn construct_multipart(
             Parameter::ComplexParameter {
                 name,
                 mime_type,
-                mut content_handle,
+                content,
             } => {
-                let mut content = Vec::new();
-                // We read out the content handle, otherwise we could stream in the file read (better) but then it would use transfer-encoding chunked -> currently not supported
-                content_handle.rewind()?;
-                content_handle.read_to_end(&mut content)?;
-                let part = Part::bytes(content).mime_str(&mime_type.to_string())?;
+                let part = Part::bytes(Vec::from(content)).mime_str(&mime_type.to_string())?;
                 form = form.part(name, part);
             }
         }
@@ -526,7 +504,7 @@ impl RawResponse {
     fn parse_response(self) -> Result<ParsedResponse> {
         Ok(ParsedResponse {
             headers: header_map_to_hash_map(&self.headers)?,
-            content: parse_part(Headers::HeaderMap(self.headers), &self.body)?,
+            content: parse_part(Headers::HeaderMap(self.headers), self.body.clone())?,
             status_code: self.status_code,
             raw: self.body,
         })
@@ -538,7 +516,7 @@ impl RawResponse {
  * For non-multipart responses this will terminate after one method invocation
  * For multipart responses this is called recursive for each part.
  */
-fn parse_part(headers: Headers, body: &[u8]) -> Result<Vec<Parameter>> {
+fn parse_part(headers: Headers, body: Bytes) -> Result<Vec<Parameter>> {
     let (name, content_type) = get_name_and_content_type(&headers)?;
     // We use essence_str to remove any attached parameters for this comparison
     if content_type.type_() == mime::MULTIPART {
@@ -548,9 +526,9 @@ fn parse_part(headers: Headers, body: &[u8]) -> Result<Vec<Parameter>> {
                 "Content type multipart misses boundary parameter".to_owned(),
             ))?
             .to_string();
-        parse_multipart(body, &boundary)
+        parse_multipart(&body, &boundary)
     } else if content_type.essence_str() == mime::APPLICATION_WWW_FORM_URLENCODED {
-        parse_form_urlencoded(body)
+        parse_form_urlencoded(&body)
     } else {
         parse_flat_data(&content_type, body, &name)
     }
@@ -588,14 +566,11 @@ fn get_name_and_content_type(headers: &Headers) -> Result<(String, Mime)> {
 /**
  * Parses content into a single complex parameter
  */
-fn parse_flat_data(content_type: &Mime, body: &[u8], name: &str) -> Result<Vec<Parameter>> {
-    let mut content = tempfile::tempfile()?;
-    content.write(&body)?;
-    content.rewind()?;
+fn parse_flat_data(content_type: &Mime, body: Bytes, name: &str) -> Result<Vec<Parameter>> {
     Ok(vec![Parameter::ComplexParameter {
         name: name.to_owned(),
         mime_type: content_type.clone(),
-        content_handle: content,
+        content: body,
     }])
 }
 
@@ -624,7 +599,7 @@ fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<Parameter>> {
             multipart::server::ReadEntryResult::Entry(mut entry) => {
                 let mut body: Vec<u8> = Vec::new();
                 entry.data.read_to_end(&mut body)?;
-                parameters.extend(parse_part(Headers::PartHeaders(entry.headers), &body)?)
+                parameters.extend(parse_part(Headers::PartHeaders(entry.headers), body.into())?)
             }
             multipart::server::ReadEntryResult::End(_) => return Ok(parameters),
             multipart::server::ReadEntryResult::Error(_, error) => {
@@ -661,6 +636,7 @@ impl Into<reqwest::Method> for Method {
 #[cfg(test)]
 mod testing {
     use super::*;
+    use std::fs;
     use std::io::{Read, Seek};
 
     #[test]
@@ -759,13 +735,12 @@ mod testing {
         fn test_building_singular_complex_text_body() -> Result<()> {
             let test_url = "http://localhost:5678";
             let mut client = Client::new(test_url, Method::POST)?;
-            let file = "./test_files/text/file_example.xml";
-            let file = fs::File::open(file)?;
+            let content = fs::read("./test_files/text/file_example.xml")?.into();
 
             client.add_parameter(Parameter::ComplexParameter {
                 name: "test_file".to_owned(),
                 mime_type: mime::TEXT_XML,
-                content_handle: file,
+                content,
             });
             let mut request_builder = client
                 .reqwest_client
@@ -795,13 +770,12 @@ mod testing {
         fn test_building_singular_complex_binary_body() -> Result<()> {
             let test_url = "http://localhost:5678";
             let mut client = Client::new(test_url, Method::POST)?;
-            let test_file = "./test_files/binary/16x16.jpg";
-            let file = fs::File::open(test_file)?;
+            let content = fs::read("./test_files/binary/16x16.jpg")?.into();
 
             client.add_parameter(Parameter::ComplexParameter {
                 name: "test_file".to_owned(),
                 mime_type: mime::IMAGE_JPEG,
-                content_handle: file,
+                content,
             });
             let mut request_builder = client
                 .reqwest_client
@@ -860,20 +834,18 @@ mod testing {
             let test_url = "http://localhost:5678";
             let mut client = Client::new(test_url, Method::POST)?;
 
-            let test_file = "./test_files/binary/16x16.jpg";
-            let file = fs::File::open(test_file)?;
+            let content = fs::read("./test_files/binary/16x16.jpg")?.into();
             client.add_parameter(Parameter::ComplexParameter {
                 name: "test_jpg".to_owned(),
                 mime_type: mime::IMAGE_JPEG,
-                content_handle: file,
+                content,
             });
 
-            let test_file = "./test_files/text/file_example.xml";
-            let file = fs::File::open(test_file)?;
+            let content = fs::read("./test_files/text/file_example.xml")?.into();
             client.add_parameter(Parameter::ComplexParameter {
                 name: "test_xml".to_owned(),
                 mime_type: mime::TEXT_XML,
-                content_handle: file,
+                content,
             });
 
             client.add_parameter(Parameter::SimpleParameter {
@@ -906,7 +878,7 @@ mod testing {
                 parse_headers_from_file("./test_files/http/headers/simple_singular_headers.txt")?;
             println!("Headers: {:?}", headers);
             let body = fs::read("./test_files/http/bodies/simple_singular_body.txt")?;
-            let mut result = parse_part(Headers::HeaderMap(headers), &body)?;
+            let mut result = parse_part(Headers::HeaderMap(headers), body.into())?;
             assert_eq!(result.len(), 1);
             let result = result.pop().unwrap();
             match result {
@@ -931,19 +903,16 @@ mod testing {
             )?;
             println!("Headers: {:?}", headers);
             let body = fs::read("./test_files/http/bodies/text_file_singular_body.txt")?;
-            let mut result = parse_part(Headers::HeaderMap(headers), &body)?;
+            let mut result = parse_part(Headers::HeaderMap(headers), body.clone().into())?;
             println!("{:?}", result);
             match result.pop().unwrap() {
                 Parameter::SimpleParameter { .. } => panic!("Should not happen"),
                 Parameter::ComplexParameter {
-                    mut content_handle,
+                    content,
                     mime_type,
                     ..
                 } => {
-                    println!("{:?}", content_handle);
-                    let mut buffer = Vec::new();
-                    content_handle.read_to_end(&mut buffer)?;
-                    assert_eq!(body, buffer);
+                    assert_eq!(body, content);
                     assert_eq!(mime_type.get_param("charset").unwrap(), "utf-8");
                 }
             };
@@ -955,20 +924,18 @@ mod testing {
             let headers =
                 parse_headers_from_file("./test_files/http/headers/jpg_file_singular_headers.txt")?;
             let body = fs::read("./test_files/http/bodies/jpg_file_singular_body.txt")?;
-            let mut result = parse_part(Headers::HeaderMap(headers), &body)?;
+            let mut result = parse_part(Headers::HeaderMap(headers), body.clone().into())?;
             match result.pop().unwrap() {
                 Parameter::SimpleParameter { .. } => panic!("Should not happen"),
                 Parameter::ComplexParameter {
                     name,
                     mime_type,
-                    mut content_handle,
+                    content,
                 } => {
                     // Test custom name via content-id header:
                     assert_eq!(name, "moon.jpg");
                     assert_eq!(mime_type, APPLICATION_OCTET_STREAM);
-                    let mut buffer = Vec::new();
-                    content_handle.read_to_end(&mut buffer)?;
-                    assert_eq!(body, buffer);
+                    assert_eq!(body, content);
                     // Using custom name:
                 }
             };
@@ -981,7 +948,7 @@ mod testing {
                 parse_headers_from_file("./test_files/http/headers/text_multipart_headers.txt")?;
             println!("Headers: {:?}", headers);
             let body = fs::read("./test_files/http/bodies/text_multipart_body.txt")?;
-            let result = parse_part(Headers::HeaderMap(headers), &body)?;
+            let result = parse_part(Headers::HeaderMap(headers), body.into())?;
             assert_eq!(result.len(), 3);
             for (index, parameter) in result.into_iter().enumerate() {
                 println!("Checking parameter {}", index);
@@ -990,14 +957,12 @@ mod testing {
                     Parameter::ComplexParameter {
                         name,
                         mime_type,
-                        mut content_handle,
+                        content,
                     } => {
                         assert_eq!(mime_type, TEXT_PLAIN_UTF_8);
                         assert_eq!(name, format!("simple_param_{}test", index));
 
-                        let mut content = String::new();
-                        content_handle.read_to_string(&mut content)?;
-                        assert_eq!(content, format!("simple_value{}", index));
+                        assert_eq!(content, format!("simple_value{}", index).into_bytes());
                     }
                 }
             }
@@ -1011,7 +976,7 @@ mod testing {
                 parse_headers_from_file("./test_files/http/headers/mixed_multipart_headers.txt")?;
             println!("Headers: {:?}", headers);
             let body = fs::read("./test_files/http/bodies/mixed_multipart_body.txt")?;
-            let mut result = parse_part(Headers::HeaderMap(headers), &body)?;
+            let mut result = parse_part(Headers::HeaderMap(headers), body.into())?;
             assert_eq!(result.len(), 3);
             result.iter().for_each(|parameter| {
                 assert!(matches!(parameter, Parameter::ComplexParameter { .. }))
@@ -1034,16 +999,12 @@ mod testing {
                     Parameter::ComplexParameter {
                         name,
                         mime_type,
-                        content_handle,
+                        content,
                     } => {
                         assert_eq!(name, expected_names[index]);
                         assert_eq!(mime_type.to_string(), expected_mime_types[index]);
 
-                        let mut content = Vec::new();
-                        content_handle
-                            .read_to_end(&mut content)
-                            .expect("Error reading parameter content");
-                        assert_eq!(content, expected_content[index]);
+                        assert_eq!(*content, expected_content[index]);
                     }
                 });
 
@@ -1093,7 +1054,7 @@ mod testing {
                 Parameter::ComplexParameter {
                     name: "a".to_owned(),
                     mime_type: TEXT_PLAIN,
-                    content_handle: tempfile::tempfile().unwrap(),
+                    content: Bytes::new(),
                 },
             ]);
             let req_builder = client

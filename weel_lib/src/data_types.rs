@@ -5,6 +5,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{JoinHandle, ThreadId};
 use std::{collections::HashMap, path::PathBuf};
 
+use bytes::Bytes;
 use http_helper::Parameter;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -317,8 +318,8 @@ impl<T: Default> BlockingQueue<T> {
 #[allow(non_camel_case_types)]
 type float = f32;
 
-pub enum CallbackType<'a> {
-    Raw(&'a [u8]),
+pub enum CallbackType {
+    Raw(Bytes),
     Structured(Vec<Parameter>)
 }
 

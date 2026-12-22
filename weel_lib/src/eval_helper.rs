@@ -2,7 +2,6 @@ use core::str;
 use std::{
     collections::HashMap,
     fmt::Display,
-    io::{Read, Seek},
     sync::Mutex,
     thread,
 };
@@ -46,26 +45,26 @@ pub fn test_condition(
     client.add_complex_parameter(
         "dataelements",
         APPLICATION_JSON,
-        serde_json::to_string_pretty(&dynamic_context.data)?.as_bytes(),
+        serde_json::to_string_pretty(&dynamic_context.data)?,
     )?;
 
     if let Some(context) = thread_local {
         client.add_complex_parameter(
             "local",
             APPLICATION_JSON,
-            serde_json::to_string_pretty(context)?.as_bytes(),
+            serde_json::to_string_pretty(context)?,
         )?;
     }
 
     let endpoints = serde_json::to_string(&dynamic_context.endpoints)?;
-    client.add_complex_parameter("endpoints", APPLICATION_JSON, endpoints.as_bytes())?;
+    client.add_complex_parameter("endpoints", APPLICATION_JSON, endpoints)?;
     let additional = connection_wrapper.additional();
     let additional = if additional.is_null() {
         "{}".to_owned()
     } else {
         serde_json::to_string(&additional)?
     };
-    client.add_complex_parameter("additional", APPLICATION_JSON, additional.as_bytes())?;
+    client.add_complex_parameter("additional", APPLICATION_JSON, additional)?;
 
     let mut result = client.execute()?;
 
@@ -108,12 +107,10 @@ pub fn test_condition(
                 }
                 Parameter::ComplexParameter {
                     name,
-                    mut content_handle,
+                    content,
                     ..
                 } => {
-                    let mut content = String::new();
-                    content_handle.read_to_string(&mut content)?;
-                    let content = content.replace("\"", "");
+                    let content = str::from_utf8(&content)?.replace("\"", "");
                     if content.len() == 0 {
                         return Err(Error::EvalError(EvalError::SyntaxError(
                             "Provided code is not an expression! Evaluation returned empty"
@@ -163,11 +160,11 @@ pub fn test_condition(
                 }
                 Parameter::ComplexParameter {
                     name,
-                    mut content_handle,
+                    content,
                     ..
                 } => {
                     p_name = name;
-                    content_handle.read_to_string(&mut p_content)?;
+                    p_content.push_str(str::from_utf8(&content)?);
                 }
             };
             match p_name.as_str() {
@@ -283,39 +280,39 @@ pub fn evaluate_expression(
         client.add_complex_parameter(
             "dataelements",
             APPLICATION_JSON,
-            serde_json::to_string_pretty(&dynamic_context.data)?.as_bytes(),
+            serde_json::to_string_pretty(&dynamic_context.data)?,
         )?;
 
         if let Some(context) = thread_local {
             client.add_complex_parameter(
                 "local",
                 APPLICATION_JSON,
-                serde_json::to_string_pretty(context)?.as_bytes(),
+                serde_json::to_string_pretty(context)?,
             )?;
         }
 
         let endpoints = serde_json::to_string(&dynamic_context.endpoints)?;
-        client.add_complex_parameter("endpoints", APPLICATION_JSON, endpoints.as_bytes())?;
+        client.add_complex_parameter("endpoints", APPLICATION_JSON, endpoints)?;
 
         let additional = if additional.is_null() {
             "{}".to_owned()
         } else {
             serde_json::to_string(&additional)?
         };
-        client.add_complex_parameter("additional", APPLICATION_JSON, additional.as_bytes())?;
+        client.add_complex_parameter("additional", APPLICATION_JSON, additional)?;
 
         if let Some(status) = weel_status {
             client.add_complex_parameter(
                 "status",
                 APPLICATION_JSON,
-                serde_json::to_string(&status)?.as_bytes(),
+                serde_json::to_string(&status)?,
             )?;
         }
         if let Some(call_result) = call_result {
             client.add_complex_parameter(
                 "call_result",
                 APPLICATION_JSON,
-                serde_json::to_string(&call_result)?.as_bytes(),
+                serde_json::to_string(&call_result)?,
             )?;
         }
 
@@ -323,7 +320,7 @@ pub fn evaluate_expression(
             client.add_complex_parameter(
                 "call_headers",
                 APPLICATION_JSON,
-                serde_json::to_string(&call_headers)?.as_bytes(),
+                serde_json::to_string(&call_headers)?,
             )?;
         }
     }
@@ -375,11 +372,10 @@ pub fn evaluate_expression(
             }
             Parameter::ComplexParameter {
                 name,
-                mut content_handle,
+                content,
                 ..
             } => {
-                let mut content = String::new();
-                content_handle.read_to_string(&mut content)?;
+                let content = str::from_utf8(&content)?.to_owned();
                 match name.as_str() {
                     "result" => {
                         if content.len() == 0 {
@@ -618,7 +614,7 @@ pub fn structurize_result(
         http_helper::Client::new(eval_backend_structurize_url, http_helper::Method::PUT)?;
     match body {
         CallbackType::Raw(body) => {
-            println!("Callback body length: {}", String::from_utf8(body.to_owned()).unwrap().len());
+            println!("Callback body length: {}", String::from_utf8(body.to_vec()).unwrap().len());
             let content_string = options.get(CONTENT_TYPE.as_str());
             // TODO: The default cannot be json! (just for worklist for now) -> Needs to be octet-stream or none and structurize service has to guess!
             let mime_type = match content_string {
@@ -664,14 +660,11 @@ pub fn structurize_result(
             Ok(match content.pop().unwrap() {
                 Parameter::SimpleParameter { value, .. } => serde_json::from_str::<Value>(&value)?,
                 Parameter::ComplexParameter {
-                    mut content_handle,
+                    content,
                     name: _,
                     ..
                 } => {
-                    let mut content = String::new();
-                    content_handle.rewind()?;
-                    content_handle.read_to_string(&mut content)?;
-                    serde_json::from_str::<Value>(&content)?
+                    serde_json::from_str::<Value>(str::from_utf8(&content)?)?
                 }
             })
         }
