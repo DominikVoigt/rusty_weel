@@ -123,7 +123,7 @@ impl Client {
     pub fn new(url: &str, method: Method) -> Result<Client> {
         let mut client = reqwest::blocking::Client::builder();
         client = client.timeout(Duration::from_secs(20));
-        let client = client.build().unwrap();
+        let client = client.build()?;
         let (base_url, parameters) = generate_base_url(url)?;
         let mut client = Client {
             method,
@@ -463,9 +463,6 @@ fn construct_multipart(
     for parameter in parameters {
         match parameter {
             Parameter::SimpleParameter { name, value, .. } => {
-                // For now, in multipart, we do not url encode the names and values
-                let name = urlencoding::decode(&name).unwrap().into_owned();
-                let value = urlencoding::decode(&value).unwrap().into_owned();
                 // A simple parameter without a value will result in a part without a part body
                 let part = Part::text(value);
                 form = form.part(name, part);
@@ -1074,6 +1071,33 @@ mod testing {
                 req.body().unwrap().as_bytes().unwrap(),
                 "a=b&c=d".as_bytes()
             );
+        }
+
+        // code for the eval service is sent as simple parameter in a multipart, % has to stay as it is
+        #[test]
+        fn test_multipart_simple_parameter_with_percent() {
+            let mut client = Client::new("http://test.org", crate::Method::PUT).unwrap();
+            client.add_parameter(Parameter::SimpleParameter {
+                name: "code".to_owned(),
+                value: "data.count%10 == 0".to_owned(),
+                param_type: ParameterType::Body,
+            });
+            client.add_parameter(Parameter::SimpleParameter {
+                name: "code2".to_owned(),
+                value: "data.text = '100%ab'".to_owned(),
+                param_type: ParameterType::Body,
+            });
+            client
+                .add_complex_parameter("dataelements", APPLICATION_JSON, "{}".as_bytes())
+                .unwrap();
+            let req_builder = client
+                .reqwest_client
+                .request(Method::PUT, "http://test.org".parse::<Url>().unwrap());
+            let mut req = client.generate_body(req_builder).unwrap().build().unwrap();
+            let body = req.body_mut().as_mut().unwrap().buffer().unwrap();
+            let body = str::from_utf8(body).unwrap();
+            assert!(body.contains("name=\"code\"\r\n\r\ndata.count%10 == 0\r\n"));
+            assert!(body.contains("name=\"code2\"\r\n\r\ndata.text = '100%ab'\r\n"));
         }
 
         #[test]
